@@ -259,7 +259,7 @@ async def get_current_weather() -> Dict[str, Any]:
       |> keep(columns: ["_field", "_value"])
     '''
 
-    # 2. Recent 5-minute precipitation/lightning window for live condition overrides
+    # 2. Recent 5-minute precipitation/lightning window for active-rain overrides
     recent_wx_query = f'''
     from(bucket: "{INFLUXDB_BUCKET}")
       |> range(start: -5m)
@@ -269,7 +269,7 @@ async def get_current_weather() -> Dict[str, Any]:
       |> keep(columns: ["_field", "_value"])
     '''
 
-    # 3. Hourly Conditions Query (fallback when dry)
+    # 3. Hourly Conditions Query (default when dry)
     hourly_condition_query = f'''
     from(bucket: "{INFLUXDB_BUCKET}")
       |> range(start: {start_str}, stop: {stop_str})
@@ -322,7 +322,7 @@ async def get_current_weather() -> Dict[str, Any]:
 
         precip_inches = round(daily_rain_mm / 25.4, 2)
 
-        # Calculate instantaneous rain rate (in/hr) from latest 1-minute accumulation
+        # Instantaneous rain rate (in/hr) from latest 1-minute accumulation
         latest_1m_mm = float(raw_data.get("precip_accum_last_1m") or 0.0)
         latest_rate_mm_hr = float(raw_data.get("precip_rate") or 0.0)
         if latest_1m_mm > 0:
@@ -332,7 +332,7 @@ async def get_current_weather() -> Dict[str, Any]:
         else:
             rain_rate_in_hr = 0.0
 
-        # Override forecast conditions/icon when local Tempest sensors detect active rain or lightning
+        # Only override hourly forecast when active precipitation is detected
         conditions = raw_data.get("conditions", "Unknown")
         icon = raw_data.get("icon", "unknown")
 
@@ -346,22 +346,19 @@ async def get_current_weather() -> Dict[str, Any]:
         recent_precip_type = int(recent_data.get("precip_type") or 0)
         recent_ltg = int(recent_data.get("lightning_strike_count") or 0)
 
-        if recent_ltg > 0:
-            if recent_rate_in_hr > 0 or recent_precip_type == 1:
+        if recent_rate_in_hr > 0 or recent_precip_type == 1:
+            if recent_ltg >= 2:
                 conditions = "Thunderstorms"
                 icon = "thunderstorm"
+            elif recent_rate_in_hr >= 0.30:
+                conditions = "Heavy Rain"
+                icon = "rain"
+            elif recent_rate_in_hr >= 0.05:
+                conditions = "Rain"
+                icon = "rain"
             else:
-                conditions = "Thunderstorms Possible"
-                icon = "thunderstorms-possible"
-        elif recent_rate_in_hr >= 0.30:
-            conditions = "Heavy Rain"
-            icon = "rain"
-        elif recent_rate_in_hr >= 0.05:
-            conditions = "Rain"
-            icon = "rain"
-        elif recent_rate_in_hr > 0 or recent_precip_type == 1:
-            conditions = "Light Rain"
-            icon = "rain"
+                conditions = "Light Rain"
+                icon = "rain"
         else:
             solar_rad = raw_data.get("solar_radiation")
             if (
