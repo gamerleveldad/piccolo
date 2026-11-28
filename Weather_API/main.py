@@ -82,7 +82,6 @@ def calculate_vpd_kpa(
         vpd = es_kpa * max(0.0, 1.0 - (float(rh) / 100.0))
         return round(vpd, 2)
     if raw_vpd_hpa is not None:
-        # weatherflow-collector writes calculated_vpd in hPa (1 kPa = 10 hPa)
         val = float(raw_vpd_hpa)
         return round(val / 10.0, 2) if val > 3.5 else round(val, 2)
     return None
@@ -176,6 +175,11 @@ async def get_daily_forecast() -> List[Dict[str, Any]]:
       |> range(start: -1d, stop: 10d)
       |> filter(fn: (r) => r["_measurement"] == "weatherflow_forecast_hourly")
       |> filter(fn: (r) => r["_field"] == "precip" or r["_field"] == "wind_avg" or r["_field"] == "wind_gust")
+      |> map(fn: (r) => ({{ r with lead_days: if exists r.number_of_days_out then int(v: r.number_of_days_out) else 99 }}))
+      |> group(columns: ["_time", "_field"])
+      |> sort(columns: ["lead_days"], desc: false)
+      |> first()
+      |> keep(columns: ["_time", "_field", "_value"])
       |> pivot(rowKey: ["_time"], columnKey: ["_field"], valueColumn: "_value")
     '''
     local_tz = ZoneInfo("America/New_York")
@@ -269,13 +273,16 @@ async def get_current_weather() -> Dict[str, Any]:
       |> keep(columns: ["_field", "_value"])
     '''
 
-    # 3. Hourly Conditions Query (default when dry)
+    # 3. Latest Hourly Conditions Query (pick lowest number_of_days_out = today's forecast)
     hourly_condition_query = f'''
     from(bucket: "{INFLUXDB_BUCKET}")
       |> range(start: {start_str}, stop: {stop_str})
       |> filter(fn: (r) => r["_measurement"] == "weatherflow_forecast_hourly")
       |> filter(fn: (r) => r["_field"] == "conditions" or r["_field"] == "icon")
-      |> last()
+      |> map(fn: (r) => ({{ r with lead_days: if exists r.number_of_days_out then int(v: r.number_of_days_out) else 99 }}))
+      |> group(columns: ["_field"])
+      |> sort(columns: ["lead_days"], desc: false)
+      |> first()
       |> keep(columns: ["_field", "_value"])
     '''
 
@@ -429,6 +436,10 @@ async def get_hourly_forecast(
     from(bucket: "{INFLUXDB_BUCKET}")
       |> range(start: {start_str}, stop: {stop_str})
       |> filter(fn: (r) => r["_measurement"] == "weatherflow_forecast_hourly")
+      |> map(fn: (r) => ({{ r with lead_days: if exists r.number_of_days_out then int(v: r.number_of_days_out) else 99 }}))
+      |> group(columns: ["_time", "_field"])
+      |> sort(columns: ["lead_days"], desc: false)
+      |> first()
       |> keep(columns: ["_time", "_field", "_value"])
       |> pivot(rowKey: ["_time"], columnKey: ["_field"], valueColumn: "_value")
       |> sort(columns: ["_time"])
@@ -621,6 +632,10 @@ async def get_hourly_advanced() -> List[Dict[str, Any]]:
     from(bucket: "{INFLUXDB_BUCKET}")
       |> range(start: {start_str}, stop: {stop_str})
       |> filter(fn: (r) => r["_measurement"] == "weatherflow_forecast_hourly")
+      |> map(fn: (r) => ({{ r with lead_days: if exists r.number_of_days_out then int(v: r.number_of_days_out) else 99 }}))
+      |> group(columns: ["_time", "_field"])
+      |> sort(columns: ["lead_days"], desc: false)
+      |> first()
       |> keep(columns: ["_time", "_field", "_value"])
       |> pivot(rowKey: ["_time"], columnKey: ["_field"], valueColumn: "_value")
       |> sort(columns: ["_time"])
