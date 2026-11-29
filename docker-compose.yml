@@ -168,6 +168,8 @@ services:
       dockerfile: Dockerfile
     container_name: crunchyroll_scanner
     restart: unless-stopped
+    init: true
+    shm_size: "1gb"
     volumes:
       - ./data/cr_notifier:/app/data
     environment:
