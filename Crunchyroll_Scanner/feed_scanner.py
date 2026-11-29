@@ -1,22 +1,27 @@
 import os
 import re
+import sys
+import time
+import threading
 import psycopg2
 import requests
-import time
 import schedule
-import threading
-import sys
 from bs4 import BeautifulSoup
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
+from pydantic import BaseModel, Field
 from google import genai
+from google.genai import types
 
 # ─── CONFIGURATION & GLOBALS ──────────────────────────────────────────────────
 CALENDAR_URL = "https://www.crunchyroll.com/simulcastcalendar?filter=premium"
 DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK")
-DB_FILE = "anime_tracker.db"
+GEMINI_API_KEY = os.environ.get("CRUNCHYROLL_GEMINI_API_KEY")
 
-# Master list used to safely seed your database on its initial setup run
+# Primary model prioritizes high RPM/RPD quotas and low latency; fallback ensures availability
+PRIMARY_MODEL = os.environ.get("CRUNCHYROLL_GEMINI_MODEL", "gemini-2.5-flash-lite")
+FALLBACK_MODELS = list(dict.fromkeys([PRIMARY_MODEL, "gemini-2.5-flash"]))
+
 SEED_WATCHLIST = [
     "The Beginning After the End",
     "Classroom of the Elite",
@@ -31,12 +36,79 @@ SEED_WATCHLIST = [
     "Daemons of the Shadow Realm"
 ]
 
+
+# ─── PYDANTIC SCHEMAS FOR GEMINI STRUCTURED OUTPUT ────────────────────────────
+class MatchedRelease(BaseModel):
+    watchlist_name: str = Field(
+        description="The exact matching title from the provided watchlist."
+    )
+    calendar_title: str = Field(
+        description="The full show title as displayed on the Crunchyroll calendar."
+    )
+    episode_info: str = Field(
+        description="Normalized episode string, e.g., 'Episode 5', 'Episodes 1-2', or 'New Drop'."
+    )
+    weekday_index: int = Field(
+        description="Day of the week the release falls on: 0=Monday, 1=Tuesday, 2=Wednesday, 3=Thursday, 4=Friday, 5=Saturday, 6=Sunday."
+    )
+    date_label: str = Field(
+        description="The date or day header shown on the calendar column (e.g., '11/29', 'Sun', 'TODAY')."
+    )
+
+
+class CalendarExtraction(BaseModel):
+    matches: list[MatchedRelease] = Field(
+        default_factory=list,
+        description="All English-dubbed releases in the target date window that match the provided watchlist."
+    )
+
+
+# ─── GEMINI CLIENT WITH RETRY & FALLBACK ──────────────────────────────────────
+def generate_with_reliability(contents: str, schema=None, temperature: float = 0.1):
+    """
+    Calls Gemini using the dedicated Crunchyroll API key with exponential backoff
+    for 429/503 transient errors and automatic model fallback.
+    """
+    if not GEMINI_API_KEY:
+        print("⚠️ Missing CRUNCHYROLL_GEMINI_API_KEY environment variable.")
+        return None
+
+    client = genai.Client(api_key=GEMINI_API_KEY)
+    config_kwargs = {"temperature": temperature}
+    if schema is not None:
+        config_kwargs["response_mime_type"] = "application/json"
+        config_kwargs["response_schema"] = schema
+
+    config = types.GenerateContentConfig(**config_kwargs)
+
+    for model_name in FALLBACK_MODELS:
+        for attempt in range(3):
+            try:
+                return client.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                    config=config,
+                )
+            except Exception as e:
+                err_str = str(e)
+                is_transient = any(code in err_str for code in ("429", "503", "500", "RESOURCE_EXHAUSTED", "UNAVAILABLE"))
+                if is_transient and attempt < 2:
+                    wait_sec = 5 * (3 ** attempt)  # 5s, 15s
+                    print(f"⏳ Gemini ({model_name}) busy/rate-limited (attempt {attempt + 1}/3). Retrying in {wait_sec}s...")
+                    time.sleep(wait_sec)
+                else:
+                    print(f"⚠️ Gemini model {model_name} failed: {e}")
+                    break
+
+    return None
+
+
 # ─── DATABASE OPERATIONS ──────────────────────────────────────────────────────
 def get_db_connection():
     """Attempts to connect to PostgreSQL, retrying if the database is still booting up."""
     retries = 5
     delay = 3
-    
+
     for i in range(retries):
         try:
             return psycopg2.connect(
@@ -47,17 +119,17 @@ def get_db_connection():
             )
         except psycopg2.OperationalError as e:
             if i < retries - 1:
-                print(f"⏳ PostgreSQL isn't ready yet (Attempt {i+1}/{retries}). Retrying in {delay}s...")
+                print(f"⏳ PostgreSQL isn't ready yet (Attempt {i + 1}/{retries}). Retrying in {delay}s...")
                 time.sleep(delay)
             else:
-                # Out of retries, raise the original error
                 raise e
+
+
 def init_db():
-    """Initializes the tracking database with support for active tracking, history, and recommendations."""
+    """Initializes tracking tables and ensures required columns exist."""
     conn = get_db_connection()
     cursor = conn.cursor()
-    
-    # Feature #1: Schedule Tracking
+
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS watchlist_schedule (
             anime_name TEXT PRIMARY KEY,
@@ -65,60 +137,37 @@ def init_db():
             last_seen_date TEXT
         )
     ''')
-    
-    # Feature #2: Watch History Core
+
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS watch_history (
             anime_name TEXT PRIMARY KEY,
-            status TEXT,               -- 'Watching', 'Dormant', 'Completed', 'Dropped'
-            user_rating TEXT           -- 'Liked', 'Disliked', 'Neutral'
+            status TEXT,
+            user_rating TEXT,
+            current_episode INTEGER DEFAULT 0,
+            total_episodes INTEGER DEFAULT 0
         )
     ''')
-    
-    # NEW FOR FEATURE #2: The pool of candidate shows available for suggestions
-    cursor.execute('''
-        CREATE TABLE IF NOT EXISTS recommendation_pool (
-            anime_name TEXT PRIMARY KEY,
-            genre TEXT,
-            description TEXT
-        )
-    ''')
-    
-    # ─── SEED WATCH HISTORY ─────────────────────────────────────────────────
+
+    cursor.execute("ALTER TABLE watch_history ADD COLUMN IF NOT EXISTS current_episode INTEGER DEFAULT 0;")
+    cursor.execute("ALTER TABLE watch_history ADD COLUMN IF NOT EXISTS total_episodes INTEGER DEFAULT 0;")
+
     cursor.execute("SELECT COUNT(*) FROM watch_history")
     if cursor.fetchone()[0] == 0:
         print("🌱 Seeding watch_history table...")
         for anime in SEED_WATCHLIST:
             cursor.execute('''
-                INSERT INTO watch_history (anime_name, status, user_rating)
-                VALUES (%s, 'Watching', 'Liked')
+                INSERT INTO watch_history (anime_name, status, user_rating, current_episode, total_episodes)
+                VALUES (%s, 'Watching', 'Liked', 0, 0)
                 ON CONFLICT (anime_name) DO NOTHING
             ''', (anime,))
-            
-    # ─── SEED RECOMMENDATION POOL (TEST SHOWS) ──────────────────────────────
-    # We will seed 3 shows. One of these we will deliberately mark as 'Disliked' 
-    # in your history later to prove our exclusion filter works perfectly!
-    cursor.execute("SELECT COUNT(*) FROM recommendation_pool")
-    if cursor.fetchone()[0] == 0:
-        print("🌱 Seeding recommendation pool with test candidates...")
-        test_recommendations = [
-            ("Solo Leveling", "Action", "A world-renowned hunter progression system."),
-            ("Kaiju No. 8", "Action/Sci-Fi", "A monster cleaner gets infected with powers."),
-            ("Boring Filler Show", "Comedy", "A placeholder show to test our dislike filter.")
-        ]
-        for name, genre, desc in test_recommendations:
-            cursor.execute('''
-                INSERT INTO recommendation_pool (anime_name, genre, description)
-                VALUES (%s, %s, %s)
-                ON CONFLICT (anime_name) DO NOTHING
-            ''', (name, genre, desc))
-            
+
     conn.commit()
     conn.close()
     print("💾 Database initialized and synced successfully.")
 
+
 def get_scan_targets():
-    """Fetches all anime names from the database that require active scraping ('Watching' + 'Dormant')."""
+    """Fetches all anime names from the database that require active scanning ('Watching' + 'Dormant')."""
     conn = get_db_connection()
     cursor = conn.cursor()
     cursor.execute("SELECT anime_name FROM watch_history WHERE status IN ('Watching', 'Dormant')")
@@ -126,8 +175,9 @@ def get_scan_targets():
     conn.close()
     return scan_shows
 
+
 def get_active_watching_list():
-    """Fetches ONLY the shows you are currently watching to run missing schedule verification against."""
+    """Fetches ONLY the shows currently marked 'Watching' for missing schedule verification."""
     conn = get_db_connection()
     cursor = conn.cursor()
     cursor.execute("SELECT anime_name FROM watch_history WHERE status = 'Watching'")
@@ -135,26 +185,24 @@ def get_active_watching_list():
     conn.close()
     return active_shows
 
+
 def process_episode_drop(anime_name, weekday_idx, episode_string):
     """
-    Updates the schedule, promotes Dormant shows to Watching, 
-    and safely increments the total_episodes counter using idempotency.
+    Updates the schedule, promotes Dormant shows to Watching,
+    and safely increments total_episodes using a daily date gate.
     """
     conn = get_db_connection()
     cursor = conn.cursor()
-    
-    # 1. Use an absolute date string to protect against manual redeploy double-counting
+
     today_str = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
-    
+
     cursor.execute("SELECT last_seen_date FROM watchlist_schedule WHERE anime_name = %s", (anime_name,))
     row = cursor.fetchone()
-    
-    # The Date Gate: If we already processed a drop for this show today, skip the math!
+
     if row and row[0] == today_str:
         conn.close()
         return
 
-    # Record today as the last seen date
     cursor.execute('''
         INSERT INTO watchlist_schedule (anime_name, expected_weekday, last_seen_date)
         VALUES (%s, %s, %s)
@@ -162,13 +210,11 @@ def process_episode_drop(anime_name, weekday_idx, episode_string):
             expected_weekday = excluded.expected_weekday,
             last_seen_date = excluded.last_seen_date
     ''', (anime_name, weekday_idx, today_str))
-    
-    # 2. Extract Episode Number and Promote Status
+
     nums = [int(n) for n in re.findall(r'\d+', episode_string)]
-    
+
     if nums:
         ep_max = max(nums)
-        # Idempotent approach: Set total to the exact episode number explicitly
         cursor.execute('''
             UPDATE watch_history 
             SET status = 'Watching', 
@@ -176,62 +222,59 @@ def process_episode_drop(anime_name, weekday_idx, episode_string):
             WHERE anime_name = %s
         ''', (ep_max, anime_name))
     else:
-        # Fallback approach: Increment by 1 (Safe because of the Date Gate above)
         cursor.execute('''
             UPDATE watch_history 
             SET status = 'Watching', 
                 total_episodes = total_episodes + 1
             WHERE anime_name = %s
         ''', (anime_name,))
-        
+
     conn.commit()
     conn.close()
+
 
 def check_missing_schedules(found_titles, current_weekday):
     """Compares database schedules against what actually aired today to detect anomalies."""
     active_watchlist = get_active_watching_list()
-    
+
     conn = get_db_connection()
     cursor = conn.cursor()
     cursor.execute("SELECT anime_name FROM watchlist_schedule WHERE expected_weekday = %s", (current_weekday,))
     scheduled_shows = [row[0] for row in cursor.fetchall()]
     conn.close()
-    
+
     missing_alerts = []
     for show in scheduled_shows:
-        # Dormant or Dropped shows will not be in active_watchlist, protecting them from alerts
         if show not in found_titles and show in active_watchlist:
             missing_alerts.append(f"- {show} was scheduled to have an episode today but no episodes found.")
-            
+
     return missing_alerts
+
 
 def get_smart_recommendation(active_drops):
     """
     Checks if a recommendation is needed based on active drops and pending queue.
     If needed, queries Gemini and automatically inserts the suggestion into the database.
     """
-    gemini_key = os.environ.get("GEMINI_API_KEY")
-    if not gemini_key:
-        print("⚠️ Warning: Skipping AI recommendation. Missing GEMINI_API_KEY.")
+    if not GEMINI_API_KEY:
+        print("⚠️ Warning: Skipping AI recommendation. Missing CRUNCHYROLL_GEMINI_API_KEY.")
         return None
 
     conn = get_db_connection()
     cursor = conn.cursor()
-    
-    # 1. Check the Pending Queue limit
+
     cursor.execute("SELECT COUNT(*) FROM watch_history WHERE status = 'Pending'")
     pending_count = cursor.fetchone()[0]
-    
+
     if active_drops >= 2 or pending_count >= 3:
         conn.close()
-        return None # We have enough to watch, skip the AI query!
-        
-    print(f"Quiet night and only {pending_count} pending shows. Asking Gemini...")
+        return None
 
-    # 2. Gather preferences for the AI
+    print(f"Quiet night ({active_drops} drops) and only {pending_count} pending shows. Asking Gemini...")
+
     cursor.execute("SELECT anime_name FROM watch_history WHERE status IN ('Watching', 'Dormant', 'Completed') OR user_rating = 'Liked'")
     liked_shows = [row[0] for row in cursor.fetchall()]
-    
+
     cursor.execute("SELECT anime_name FROM watch_history WHERE user_rating = 'Disliked' OR status = 'Pending'")
     excluded_shows = [row[0] for row in cursor.fetchall()]
 
@@ -259,205 +302,196 @@ def get_smart_recommendation(active_drops):
     Your response must be ONLY the exact title of the anime. No formatting, no quotes, no explanations.
     """
 
-    try:
-        client = genai.Client(api_key=gemini_key)
-        response = client.models.generate_content(model='gemini-3.5-flash', contents=prompt)
-        suggested_title = response.text.strip()
-        
+    response = generate_with_reliability(contents=prompt, temperature=0.4)
+    if response and response.text:
+        suggested_title = response.text.strip().strip('"').strip("'")
         if suggested_title:
             print(f"🧠 Gemini suggested: {suggested_title}. Adding to Pending queue...")
-            
-            # 3. Automatically add the new suggestion to the database
             cursor.execute('''
                 INSERT INTO watch_history (anime_name, status, user_rating, current_episode, total_episodes)
                 VALUES (%s, 'Pending', 'Neutral', 0, 0)
                 ON CONFLICT (anime_name) DO NOTHING
             ''', (suggested_title,))
             conn.commit()
-            
             conn.close()
             return f"**New Suggestion Added to Pending:** {suggested_title}"
-            
+
+    conn.close()
+    return None
+
+
+# ─── HTML SANITIZATION & AI CALENDAR PARSER ───────────────────────────────────
+def sanitize_calendar_html(raw_html: str) -> str:
+    """
+    Strips scripts, styles, SVGs, and CSS classes while retaining semantic layout,
+    text, datetime, and aria-label attributes so Gemini can parse any layout update cheaply.
+    """
+    soup = BeautifulSoup(raw_html, "html.parser")
+
+    for tag in soup(["script", "style", "svg", "path", "noscript", "iframe", "header", "footer", "nav", "img", "meta", "link"]):
+        tag.decompose()
+
+    root = soup.find("main") or soup.body or soup
+    allowed_attrs = {"datetime", "aria-label", "title"}
+
+    for tag in root.find_all(True):
+        tag.attrs = {k: v for k, v in tag.attrs.items() if k in allowed_attrs}
+
+    cleaned = str(root)
+    cleaned = re.sub(r'\s+', ' ', cleaned)
+    return cleaned
+
+
+def parse_calendar_with_gemini(cleaned_html: str, scan_watchlist: list[str], now_local: datetime) -> list[MatchedRelease]:
+    """Uses Gemini Structured Outputs to extract matching English-dubbed drops from the calendar."""
+    today_date = now_local.strftime("%Y-%m-%d")
+    today_md = f"{now_local.month}/{now_local.day}"
+    today_name = now_local.strftime("%A")
+    today_idx = now_local.weekday()
+
+    watchlist_formatted = "\n".join(f"- {title}" for title in scan_watchlist)
+
+    prompt = f"""
+    You are parsing the Crunchyroll Simulcast Calendar HTML to find English-dubbed episode releases.
+
+    Current Context:
+    - Today's Date: {today_date} ({today_md})
+    - Today's Day of Week: {today_name} (weekday_index = {today_idx}, where 0=Monday, 1=Tuesday, 2=Wednesday, 3=Thursday, 4=Friday, 5=Saturday, 6=Sunday)
+    - Target Date Window: ONLY extract releases airing today ({today_md} / {today_name} / 'TODAY'). Ignore other days of the week.
+
+    Watchlist to Match Against:
+    {watchlist_formatted}
+
+    Extraction Rules:
+    1. Only include releases that are English Dubbed (look for indicators like 'English Dub', 'Dub', 'English', or '(English Dub)' in the title or release metadata). Ignore sub-only or non-English dubs.
+    2. Only include releases that match one of the shows in the "Watchlist to Match Against" (allow minor punctuation or season subtitle differences, and set `watchlist_name` to the exact string from the watchlist).
+    3. Normalize `episode_info` cleanly (e.g., 'Episode 8', 'Episodes 1-2', or 'New Drop' if no episode number is listed).
+    4. Set `weekday_index` to {today_idx} for today's releases.
+
+    Cleaned Calendar HTML:
+    {cleaned_html}
+    """
+
+    print(f"🧠 Sending cleaned calendar ({len(cleaned_html):,} chars) to Gemini ({PRIMARY_MODEL})...")
+    response = generate_with_reliability(contents=prompt, schema=CalendarExtraction, temperature=0.0)
+
+    if not response or not response.text:
+        print("❌ Gemini returned an empty response for calendar extraction.")
+        return []
+
+    try:
+        parsed = CalendarExtraction.model_validate_json(response.text)
+        return parsed.matches
     except Exception as e:
-        print(f"Gemini AI Generation failed: {e}")
-        conn.close()
-        return None
+        print(f"❌ Failed to validate Gemini structured output: {e}")
+        return []
 
-# ─── PARSING & SCRAPING HELPERS ───────────────────────────────────────────────
-
-def extract_episode_details(episode_item):
-    """Scans the episode element to parse numbers, ranges, or special drops cleanly."""
-    ep_element = episode_item.find(class_=lambda c: c and "episode" in c.lower())
-    if not ep_element:
-        return "New Drop"
-        
-    raw_text = ep_element.get_text(strip=True)
-    match = re.search(r'(\d+(?:-\d+)?(?:\.\d+)?)', raw_text)
-    
-    if match:
-        found_num = match.group(1)
-        if "-" in found_num:
-            return f"Episodes {found_num}"
-        return f"Episode {found_num}"
-        
-    clean_fallback = re.sub(r'\s*available\s*', '', raw_text, flags=re.IGNORECASE).strip()
-    return clean_fallback if clean_fallback else "New Drop"
-
-def get_weekday_from_label(day_text, now_local):
-    """Converts a calendar text label (like '5/29' or 'TODAY') into an integer weekday (0-6)."""
-    day_clean = day_text.upper().strip()
-    
-    date_match = re.search(r'(\d+)/(\d+)', day_clean)
-    if date_match:
-        month = int(date_match.group(1))
-        day = int(date_match.group(2))
-        try:
-            target_date = datetime(year=now_local.year, month=month, day=day)
-            return target_date.weekday()
-        except ValueError:
-            pass
-            
-    if "TODAY" in day_clean:
-        return now_local.weekday()
-        
-    return now_local.weekday()
 
 # ─── MAIN SCRAPER ENGINE ──────────────────────────────────────────────────────
-
 def scan_live_calendar():
     init_db()
-    
-    # Pull fresh scan configurations right out of SQLite
+
     scan_watchlist = get_scan_targets()
     active_watching = get_active_watching_list()
-    
+
+    if not scan_watchlist:
+        print("ℹ️ No 'Watching' or 'Dormant' shows in database. Skipping scan.")
+        return
+
     headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
     }
     cookies = {"locale": "en-US"}
-    
+
     print("🛰️ Connecting to Crunchyroll Premium Simulcast Calendar...")
-    response = requests.get(CALENDAR_URL, headers=headers, cookies=cookies)
-    
+    try:
+        response = requests.get(CALENDAR_URL, headers=headers, cookies=cookies, timeout=20)
+    except Exception as e:
+        print(f"❌ Network error fetching calendar: {e}")
+        return
+
     if response.status_code != 200:
         print(f"❌ Failed to fetch calendar. Status Code: {response.status_code}")
         return
 
-    soup = BeautifulSoup(response.text, "html.parser")
+    cleaned_html = sanitize_calendar_html(response.text)
+    if len(cleaned_html) < 500:
+        print(f"⚠️ Warning: Calendar HTML looks unexpectedly small ({len(cleaned_html)} chars). Crunchyroll may be serving a JS-only shell or blocking requests.")
+        return
+
+    now_local = datetime.now(ZoneInfo("America/New_York"))
+    print(f"📅 Evaluating releases for {now_local.strftime('%A %Y-%m-%d')}...\n")
+
+    extracted_matches = parse_calendar_with_gemini(cleaned_html, scan_watchlist, now_local)
+
     matched_drops = []
     found_titles_today = set()
 
-    # ─── TIME WINDOW TARGETS ──────────────────────────────────────────────────
-    now_local = datetime.now(ZoneInfo("America/New_York"))
-    
-    # Changed to days=0 for your focused 11:15 AM single-day tracking operation
-    yesterday = now_local - timedelta(days=0) # This could be set to 1 if needed to see yesterdays
-    
-    target_labels = [
-        f"{yesterday.month}/{yesterday.day}",
-        f"{now_local.month}/{now_local.day}",
-        "TODAY"
-    ]
-    print(f"📅 Scanning calendar columns matching window: {target_labels}\n")
-    
-    day_blocks = soup.find_all("li", class_="day")
-
-    for day_block in day_blocks:
-        day_header = day_block.find("time")
-        if not day_header:
-            continue
-            
-        day_text = day_header.get_text(strip=True)
-        is_target = any(target.upper() in day_text.upper() for target in target_labels)
-        
-        if not is_target:
+    for item in extracted_matches:
+        # Ensure watchlist_name strictly matches our DB entry
+        matched_watchlist_name = next(
+            (anime for anime in scan_watchlist if anime.lower() == item.watchlist_name.lower()),
+            None
+        )
+        if not matched_watchlist_name:
             continue
 
-        print(f"==== Processing Column: {day_text} ====")
-        weekday_idx = get_weekday_from_label(day_text, now_local)
-        
-        episodes = day_block.find_all(["article", "div"], class_=lambda c: c and "release" in c.lower())
-        
-        for episode in episodes:
-            title_element = episode.find(["h1", "cite", "span"], class_=lambda c: c and "title" in c.lower() or "name" in c.lower())
-            if not title_element:
-                title_element = episode.find(["h1", "cite"])
-                
-            show_title = title_element.get_text(strip=True) if title_element else "Unknown Title"
-            
-            lang_element = episode.find(class_=lambda c: c and ("type" in c.lower() or "lang" in c.lower() or "subtitle" in c.lower()))
-            lang_text = lang_element.get_text(strip=True) if lang_element else "Subbed"
+        process_episode_drop(matched_watchlist_name, item.weekday_index, item.episode_info)
 
-            if "dub" in lang_text.lower() or "english" in lang_text.lower() or "english" in show_title.lower():
-                # Locate if the item belongs to your combined active or dormant scanning collection
-                matched_watchlist_name = next((anime for anime in scan_watchlist if anime.lower() in show_title.lower()), None)
-                
-                if matched_watchlist_name:
-                    episode_string = extract_episode_details(episode)
-                    
-                    # Update or learn schedule parameters
-                    process_episode_drop(matched_watchlist_name, weekday_idx, episode_string)
-                    
-                    # Log finding only if the show is actively in your 'Watching' list
-                    if weekday_idx == now_local.weekday() and matched_watchlist_name in active_watching:
-                        found_titles_today.add(matched_watchlist_name)
-                    
-                    clean_entry = (show_title, episode_string)
-                    if clean_entry not in matched_drops:
-                        print(f"   🎯 MATCH: {show_title} ({episode_string})")
-                        matched_drops.append(clean_entry)
+        if item.weekday_index == now_local.weekday() and matched_watchlist_name in active_watching:
+            found_titles_today.add(matched_watchlist_name)
 
-    print("\n" + "="*50 + "\n")
-    
+        clean_entry = (item.calendar_title, item.episode_info)
+        if clean_entry not in matched_drops:
+            print(f"   🎯 MATCH: {item.calendar_title} ({item.episode_info})")
+            matched_drops.append(clean_entry)
+
+    print("\n" + "=" * 50 + "\n")
+
     # 1. Process schedule anomalies for the day
     missing_alerts = check_missing_schedules(found_titles_today, now_local.weekday())
-    
-    # 2. FEATURE #2 TRIGGER: If fewer than 2 episodes aired tonight, grab a recommendation
+
+    # 2. Evaluate need for a new recommendation (single call when quiet)
     recommendation_line = get_smart_recommendation(len(matched_drops))
-    if len(matched_drops) < 2:
-        print("Quiet night detected (fewer than 2 active drops). Querying engine for a suggestion...")
-        recommendation_line = get_smart_recommendation(len(matched_drops))
-    
+
     # 3. Deliver structured message out to Discord
     if matched_drops or missing_alerts or recommendation_line:
         print("Updates detected. Routing to Discord...")
-        # Updated to include our new recommendation string parameter
         send_discord_notification(matched_drops, missing_alerts, recommendation_line)
     else:
         print("Scan complete. No active drops, alerts, or suggestions today.")
 
-# ─── NOTIFICATION DISPATCH ────────────────────────────────────────────────────
 
+# ─── NOTIFICATION DISPATCH ────────────────────────────────────────────────────
 def send_discord_notification(matches_list, alerts_list, recommendation_str=None):
     if not DISCORD_WEBHOOK_URL:
         print("⚠️ Warning: Discord notification skipped. Missing DISCORD_WEBHOOK variable.")
         return
 
     message_lines = []
-    
-    # Section 1: Active releases
+
     if matches_list:
         message_lines.append("Daily Dub Anime Drops")
         for title, episode in matches_list:
             message_lines.append(f"- {title}: {episode}")
-            
-    # Section 2: Missing schedule anomaly logs
+
     if alerts_list:
         if message_lines:
-            message_lines.append("") 
+            message_lines.append("")
         message_lines.append("⚠️ Missed Schedule Alerts")
         message_lines.extend(alerts_list)
-        
-    # Section 3: Feature #2 Smart Recommendation Line
+
     if recommendation_str:
         if message_lines:
-            message_lines.append("") # Clean double space layout break
+            message_lines.append("")
         message_lines.append(recommendation_str)
-        
+
     message_content = "\n".join(message_lines)
-    
+
     try:
-        response = requests.post(DISCORD_WEBHOOK_URL, json={"content": message_content})
+        response = requests.post(DISCORD_WEBHOOK_URL, json={"content": message_content}, timeout=15)
         if response.status_code == 204:
             print("Discord message delivered successfully!")
         else:
@@ -465,21 +499,20 @@ def send_discord_notification(matches_list, alerts_list, recommendation_str=None
     except Exception as e:
         print(f"Failed to dispatch web request to Discord: {e}")
 
-if __name__ == "__main__":
-    scan_live_calendar()
 
 def run_anime_pipeline():
     print("🚀 Initiating Crunchyroll schedule evaluation...")
     scan_live_calendar()
 
+
 def anime_scheduler_worker():
-    # Execute daily sweep at 17:00
     schedule.every().day.at("17:00").do(run_anime_pipeline)
-    
-    print("⏰ Crunchyroll Tracker online. Awaiting 17:00 PM window...")
+
+    print("⏰ Crunchyroll Tracker online. Awaiting 17:00 window...")
     while True:
         schedule.run_pending()
         time.sleep(1)
+
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 or os.environ.get("MANUAL_TRIGGER") == "true":
