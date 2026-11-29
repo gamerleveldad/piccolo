@@ -710,7 +710,7 @@ def fetch_dual_metars() -> list:
         "KORL": {"cat": "VFR", "raw": "KORL: METAR unavailable"},
     }
     try:
-        for item in requests.get(METAR_URL, timeout=5).json():
+        for item in requests.get(METAR_URL, timeout=300).json():
             icao = item.get("icaoId", "")
             if icao in metar_map:
                 metar_map[icao]["cat"] = item.get("fltCat", "VFR")
