@@ -27,7 +27,10 @@ PG_PASS = os.environ.get("POSTGRES_PASSWORD")
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.influx_client = InfluxDBClientAsync(
-        url=INFLUXDB_URL, token=INFLUXDB_TOKEN, org=INFLUXDB_ORG
+        url=INFLUXDB_URL,
+        token=INFLUXDB_TOKEN,
+        org=INFLUXDB_ORG,
+        timeout=30_000,
     )
     app.state.pg_pool = await asyncpg.create_pool(
         host=PG_HOST,
@@ -55,7 +58,12 @@ app.add_middleware(
 
 # --- Unit & Helper Functions ---
 def safe_float(val) -> float | None:
-    return float(val) if val is not None else None
+    if val is None:
+        return None
+    try:
+        return float(val)
+    except (ValueError, TypeError):
+        return None
 
 
 def c_to_f(c_temp: float | None) -> float | None:
@@ -436,7 +444,25 @@ async def get_hourly_forecast(
     from(bucket: "{INFLUXDB_BUCKET}")
       |> range(start: {start_str}, stop: {stop_str})
       |> filter(fn: (r) => r["_measurement"] == "weatherflow_forecast_hourly")
-      |> map(fn: (r) => ({{ r with lead_days: if exists r.number_of_days_out then int(v: r.number_of_days_out) else 99 }}))
+      |> filter(fn: (r) =>
+          r["_field"] == "air_temperature" or
+          r["_field"] == "feels_like" or
+          r["_field"] == "conditions" or
+          r["_field"] == "icon" or
+          r["_field"] == "precip_probability" or
+          r["_field"] == "precip" or
+          r["_field"] == "wind_avg" or
+          r["_field"] == "wind_gust" or
+          r["_field"] == "wind_direction_cardinal" or
+          r["_field"] == "sea_level_pressure" or
+          r["_field"] == "relative_humidity" or
+          r["_field"] == "uv"
+      )
+      |> map(fn: (r) => ({{
+          r with lead_days: if exists r.number_of_days_out and string(v: r.number_of_days_out) =~ /^[0-9]+$/
+              then int(v: r.number_of_days_out)
+              else 99
+      }}))
       |> group(columns: ["_time", "_field"])
       |> sort(columns: ["lead_days"], desc: false)
       |> first()
@@ -452,35 +478,42 @@ async def get_hourly_forecast(
         forecast_data = []
         for table in tables:
             for record in table.records:
+                slp_mbar = safe_float(record.values.get("sea_level_pressure"))
                 forecast_data.append(
                     {
                         "time": record.get_time().isoformat(),
-                        "temp_f": c_to_f(record.values.get("air_temperature")),
-                        "feels_like_f": c_to_f(record.values.get("feels_like")),
-                        "conditions": record.values.get("conditions", "Unknown"),
-                        "icon": record.values.get("icon", ""),
+                        "temp_f": c_to_f(
+                            safe_float(record.values.get("air_temperature"))
+                        ),
+                        "feels_like_f": c_to_f(
+                            safe_float(record.values.get("feels_like"))
+                        ),
+                        "conditions": record.values.get("conditions") or "Unknown",
+                        "icon": record.values.get("icon") or "",
                         "precip_probability": record.values.get(
                             "precip_probability", 0
                         ),
-                        "precip_in": mm_to_inches(record.values.get("precip")),
-                        "wind_avg_mph": ms_to_mph(record.values.get("wind_avg")),
-                        "wind_gust_mph": ms_to_mph(record.values.get("wind_gust")),
-                        "wind_direction": record.values.get(
-                            "wind_direction_cardinal", ""
+                        "precip_in": mm_to_inches(
+                            safe_float(record.values.get("precip"))
                         ),
-                        "sea_level_pressure_inhg": hpa_to_inhg(
-                            record.values.get("sea_level_pressure")
+                        "wind_avg_mph": ms_to_mph(
+                            safe_float(record.values.get("wind_avg"))
                         ),
-                        "sea_level_pressure_mbar": record.values.get(
-                            "sea_level_pressure"
+                        "wind_gust_mph": ms_to_mph(
+                            safe_float(record.values.get("wind_gust"))
                         ),
+                        "wind_direction": record.values.get("wind_direction_cardinal")
+                        or "",
+                        "sea_level_pressure_inhg": hpa_to_inhg(slp_mbar),
+                        "sea_level_pressure_mbar": slp_mbar,
                         "relative_humidity": record.values.get("relative_humidity"),
-                        "uv": record.values.get("uv"),
+                        "uv": safe_float(record.values.get("uv")),
                     }
                 )
 
         return forecast_data
     except Exception as e:
+        print(f"Error in get_hourly_forecast (hours={hours}): {e}", flush=True)
         raise HTTPException(status_code=500, detail=str(e))
 
 
