@@ -74,7 +74,12 @@
       btn.disabled = true;
       btn.textContent = 'Scanning Logs & Metrics...';
       try {
-        await fetch('/api/audit/run', { method: 'POST' });
+        const res = await fetch('/api/audit/run', { method: 'POST' });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          alert(`Audit could not complete (${res.status}): ${err.detail || 'Upstream API unavailable. Try again shortly.'}`);
+          return;
+        }
         await fetchIssues();
       } finally {
         btn.disabled = false;

@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import re
 from contextlib import asynccontextmanager
@@ -13,9 +14,16 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse
 from google import genai
-from google.genai import types
+from google.genai import errors, types
 from psycopg2.extras import RealDictCursor
 from pydantic import BaseModel, Field
+from tenacity import before_sleep_log  # Exponential backoff retry utilities
+from tenacity import (
+    retry,
+    retry_if_exception,
+    stop_after_attempt,
+    wait_exponential_jitter,
+)
 
 # --- Environment Configuration ---
 POSTGRES_HOST = os.getenv("POSTGRES_HOST", "postgres_db")
@@ -27,7 +35,7 @@ DISCORD_WEBHOOK_URL = os.getenv("OPS_DISCORD_WEBHOOK", "")
 UI_URL = os.getenv("OPS_UI_URL", "http://192.168.4.55:8005")
 AUDIT_HOUR = int(os.getenv("AUDIT_HOUR", "7"))  # 7:00 AM daily
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")  #   gemini-3.8-flash
-
+logger = logging.getLogger("ops_agent")
 # <--- UPDATED: Exclude noisy containers (e.g., ADS-B feeders) from scanning
 EXCLUDED_CONTAINERS = {
     c.strip()
@@ -256,6 +264,42 @@ def collect_system_snapshot(since_hours: int = 24) -> dict:
     }
 
 
+# Retry predicate and exponential backoff wrapper for transient Gemini 503/429 spikes
+def _is_transient_gemini_error(exc: BaseException) -> bool:
+    if isinstance(exc, errors.ServerError):
+        return True
+    if isinstance(exc, errors.APIError) and getattr(exc, "code", None) in (
+        429,
+        500,
+        502,
+        503,
+        504,
+    ):
+        return True
+    return False
+
+
+@retry(
+    retry=retry_if_exception(_is_transient_gemini_error),
+    stop=stop_after_attempt(4),
+    wait=wait_exponential_jitter(initial=2, max=20, jitter=2),
+    before_sleep=before_sleep_log(logger, logging.WARNING),
+    reraise=True,
+)
+def _call_gemini_with_retry(prompt: str) -> DailyAuditReport:
+    ai_client = genai.Client(api_key=GEMINI_API_KEY)
+    response = ai_client.models.generate_content(
+        model=GEMINI_MODEL,
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_schema=AUDIT_RESPONSE_SCHEMA,
+            temperature=0.1,
+        ),
+    )
+    return DailyAuditReport.model_validate_json(response.text)
+
+
 # --- Core Daily Audit Logic ---
 def run_daily_audit():
     snapshot = collect_system_snapshot(since_hours=24)
@@ -336,16 +380,23 @@ Instructions:
 - Provide clear, specific `remediation_steps` for each new issue.
 """
 
-    ai_client = genai.Client(api_key=GEMINI_API_KEY)
-    response = ai_client.models.generate_content(
-        model=GEMINI_MODEL,  # <--- UPDATED: Uses gemini-3.8-flash
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=AUDIT_RESPONSE_SCHEMA,
-            temperature=0.1,
-        ),
-    )
+    # <--- UPDATED: Replace direct ai_client.models.generate_content(...) block with retry + catch
+    try:
+        report: DailyAuditReport = _call_gemini_with_retry(prompt)
+    except (errors.ServerError, errors.APIError) as e:
+        logger.warning(
+            "Gemini API remained unavailable after retries (code=%s): %s",
+            getattr(e, "code", "unknown"),
+            e,
+        )
+        return {
+            "status": "upstream_unavailable",
+            "error": f"Gemini API temporarily unavailable after retries: {e}",
+            "new_issues_count": 0,
+            "verified_count": 0,
+            "fix_failed_count": 0,
+            "skipped_open_count": len(known_unfixed),
+        }
 
     # <--- UPDATED: Parse JSON string directly into the Pydantic model
     report: DailyAuditReport = DailyAuditReport.model_validate_json(response.text)
@@ -603,4 +654,7 @@ def update_issue_status(issue_id: int, body: StatusUpdate):
 
 @app.post("/api/audit/run")
 def trigger_manual_audit():
-    return run_daily_audit()
+    result = run_daily_audit()
+    if result.get("status") == "upstream_unavailable":
+        raise HTTPException(status_code=503, detail=result["error"])
+    return result
