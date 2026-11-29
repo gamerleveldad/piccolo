@@ -398,9 +398,6 @@ Instructions:
             "skipped_open_count": len(known_unfixed),
         }
 
-    # <--- UPDATED: Parse JSON string directly into the Pydantic model
-    report: DailyAuditReport = DailyAuditReport.model_validate_json(response.text)
-
     added_issues = []
     verified_fixes = []
     failed_fixes = []  # <--- UPDATED: Tracks issues transitioning to 'Fix Failed'
