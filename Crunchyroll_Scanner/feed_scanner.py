@@ -2,24 +2,24 @@ import os
 import re
 import sys
 import time
+import uuid
 import threading
 import psycopg2
 import requests
 import schedule
-from bs4 import BeautifulSoup
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
-from pydantic import BaseModel, Field
-from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
 from google import genai
 from google.genai import types
 
 # ─── CONFIGURATION & GLOBALS ──────────────────────────────────────────────────
-CALENDAR_URL = "https://www.crunchyroll.com/releasecalendar"
+CR_TOKEN_URL = "https://www.crunchyroll.com/auth/v1/token"
+CR_BROWSE_URL = "https://www.crunchyroll.com/content/v2/discover/browse"
+CR_BASIC_AUTH = "Basic bm9haWhkZXZtXzZpeWcwYThsMHE6"
+
 DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK")
 GEMINI_API_KEY = os.environ.get("CRUNCHYROLL_GEMINI_API_KEY")
 
-# Primary model prioritizes high RPM/RPD quotas and low latency; fallback ensures availability
 PRIMARY_MODEL = os.environ.get("CRUNCHYROLL_GEMINI_MODEL", "gemini-3.5-flash-lite")
 FALLBACK_MODELS = list(dict.fromkeys([PRIMARY_MODEL, "gemini-3.5-flash"]))
 
@@ -38,49 +38,18 @@ SEED_WATCHLIST = [
 ]
 
 
-# ─── PYDANTIC SCHEMAS FOR GEMINI STRUCTURED OUTPUT ────────────────────────────
-class MatchedRelease(BaseModel):
-    watchlist_name: str = Field(
-        description="The exact matching title from the provided watchlist."
-    )
-    calendar_title: str = Field(
-        description="The full show title as displayed on the Crunchyroll calendar."
-    )
-    episode_info: str = Field(
-        description="Normalized episode string without season number, e.g., 'Episode 10', 'Episodes 1-2', or 'New Drop'."
-    )
-    weekday_index: int = Field(
-        description="Day of the week the release falls on: 0=Monday, 1=Tuesday, 2=Wednesday, 3=Thursday, 4=Friday, 5=Saturday, 6=Sunday."
-    )
-    date_label: str = Field(
-        description="The date or day header shown on the calendar section (e.g., 'Sunday', 'Nov 29', 'TODAY')."
-    )
-
-
-class CalendarExtraction(BaseModel):
-    matches: list[MatchedRelease] = Field(
-        default_factory=list,
-        description="All English-dubbed releases in the target date window that match the provided watchlist."
-    )
-
-
 # ─── GEMINI CLIENT WITH RETRY & FALLBACK ──────────────────────────────────────
-def generate_with_reliability(contents: str, schema=None, temperature: float = 0.1):
+def generate_with_reliability(contents: str, temperature: float = 0.4):
     """
     Calls Gemini using the dedicated Crunchyroll API key with exponential backoff
-    for 429/503 transient errors and automatic model fallback.
+    for transient 429/503 errors and automatic model fallback.
     """
     if not GEMINI_API_KEY:
         print("⚠️ Missing CRUNCHYROLL_GEMINI_API_KEY environment variable.")
         return None
 
     client = genai.Client(api_key=GEMINI_API_KEY)
-    config_kwargs = {"temperature": temperature}
-    if schema is not None:
-        config_kwargs["response_mime_type"] = "application/json"
-        config_kwargs["response_schema"] = schema
-
-    config = types.GenerateContentConfig(**config_kwargs)
+    config = types.GenerateContentConfig(temperature=temperature)
 
     for model_name in FALLBACK_MODELS:
         for attempt in range(3):
@@ -187,7 +156,7 @@ def get_active_watching_list():
     return active_shows
 
 
-def process_episode_drop(anime_name, weekday_idx, episode_string):
+def process_episode_drop(anime_name, weekday_idx, episode_string, explicit_ep_num=None):
     """
     Updates the schedule, promotes Dormant shows to Watching,
     and safely increments total_episodes using a daily date gate.
@@ -212,10 +181,12 @@ def process_episode_drop(anime_name, weekday_idx, episode_string):
             last_seen_date = excluded.last_seen_date
     ''', (anime_name, weekday_idx, today_str))
 
-    nums = [int(n) for n in re.findall(r'\d+', episode_string)]
+    ep_max = explicit_ep_num
+    if ep_max is None:
+        nums = [int(n) for n in re.findall(r'\d+', episode_string)]
+        ep_max = max(nums) if nums else None
 
-    if nums:
-        ep_max = max(nums)
+    if ep_max is not None and ep_max > 0:
         cursor.execute('''
             UPDATE watch_history 
             SET status = 'Watching', 
@@ -321,128 +292,148 @@ def get_smart_recommendation(active_drops):
     return None
 
 
-# ─── BROWSER RENDERING, HTML SANITIZATION & AI PARSER ─────────────────────────
-def fetch_rendered_calendar_html(url: str) -> str | None:
+# ─── CRUNCHYROLL DISCOVER API CLIENT ──────────────────────────────────────────
+def fetch_recent_crunchyroll_episodes(now_local: datetime) -> list[dict] | None:
     """
-    Launches headless Chromium via Playwright to render Crunchyroll's React
-    Release Calendar in US Eastern Time and returns the hydrated HTML.
+    Authenticates anonymously against Crunchyroll's web auth endpoint and fetches
+    the recent episode release feed from /content/v2/discover/browse.
     """
+    session = requests.Session()
+    session.headers.update({
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Origin": "https://www.crunchyroll.com",
+        "Referer": "https://www.crunchyroll.com/releasecalendar",
+    })
+
     try:
-        with sync_playwright() as p:
-            browser = p.chromium.launch(
-                headless=True,
-                args=[
-                    "--no-sandbox",
-                    "--disable-setuid-sandbox",
-                    "--disable-dev-shm-usage",
-                    "--disable-gpu",
-                ],
+        tok_res = session.post(
+            CR_TOKEN_URL,
+            headers={
+                "Authorization": CR_BASIC_AUTH,
+                "Content-Type": "application/x-www-form-urlencoded",
+                "ETP-Anonymous-ID": str(uuid.uuid4()),
+            },
+            data={"grant_type": "client_id"},
+            timeout=15,
+        )
+        if tok_res.status_code != 200:
+            print(f"❌ Crunchyroll auth failed ({tok_res.status_code}): {tok_res.text[:200]}")
+            return None
+
+        token = tok_res.json().get("access_token")
+        if not token:
+            print("❌ Crunchyroll auth response missing access_token.")
+            return None
+
+        tomorrow_midnight = (now_local + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+        window_start = tomorrow_midnight - timedelta(days=3)
+
+        all_items = []
+        start_offset = 0
+
+        while start_offset < 500:
+            params = {
+                "type": "episode",
+                "sort_by": "newly_added",
+                "ratings": "true",
+                "n": 100,
+                "start": start_offset,
+                "from_date": int(window_start.timestamp() * 1000),
+                "to_date": int(tomorrow_midnight.timestamp() * 1000),
+                "locale": "en-US",
+            }
+            browse_res = session.get(
+                CR_BROWSE_URL,
+                headers={"Authorization": f"Bearer {token}"},
+                params=params,
+                timeout=20,
             )
-            context = browser.new_context(
-                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-                locale="en-US",
-                timezone_id="America/New_York",
-                viewport={"width": 1440, "height": 900},
-            )
-            page = context.new_page()
+            if browse_res.status_code != 200:
+                print(f"❌ Crunchyroll browse API failed ({browse_res.status_code}): {browse_res.text[:200]}")
+                return None
 
-            # Block heavy media/fonts to speed up rendering and keep RAM low on the Pi
-            page.route(
-                "**/*",
-                lambda route: route.abort()
-                if route.request.resource_type in ("image", "media", "font")
-                else route.continue_(),
-            )
+            payload = browse_res.json()
+            batch = payload.get("data", [])
+            all_items.extend(batch)
 
-            page.goto(url, wait_until="domcontentloaded", timeout=30000)
+            total_available = payload.get("total", len(all_items))
+            if not batch or len(all_items) >= total_available:
+                break
+            start_offset += len(batch)
 
-            try:
-                page.wait_for_selector('[data-t="series-page-link"]', timeout=20000)
-                # Brief settle time so all day sections and language badges finish hydrating
-                page.wait_for_timeout(1500)
-            except PlaywrightTimeoutError:
-                print("⚠️ Timed out waiting for release cards to hydrate; capturing available DOM.")
-
-            html = page.content()
-            browser.close()
-            return html
+        return all_items
     except Exception as e:
-        print(f"❌ Playwright failed to render calendar: {e}")
+        print(f"❌ Error querying Crunchyroll API: {e}")
         return None
 
 
-def sanitize_calendar_html(raw_html: str) -> str:
-    """
-    Strips scripts, styles, and noisy CSS classes while preserving semantic layout,
-    text, data-t attributes, aria-labels, and SVG microphone icon markers.
-    """
-    soup = BeautifulSoup(raw_html, "html.parser")
+def get_release_date_local(meta: dict, tz: ZoneInfo):
+    """Resolves the episode's US Eastern release date from Crunchyroll metadata."""
+    for field in ("premium_available_date", "available_date"):
+        raw_ts = meta.get(field)
+        if raw_ts and not str(raw_ts).startswith("9998"):
+            try:
+                dt_utc = datetime.fromisoformat(str(raw_ts).replace("Z", "+00:00"))
+                return dt_utc.astimezone(tz).date()
+            except ValueError:
+                pass
 
-    for tag in soup(["script", "style", "noscript", "iframe", "header", "footer", "nav", "img", "meta", "link"]):
-        tag.decompose()
+    for field in ("episode_air_date", "upload_date"):
+        raw_ts = meta.get(field)
+        if raw_ts and not str(raw_ts).startswith("9998"):
+            try:
+                dt_utc = datetime.fromisoformat(str(raw_ts).replace("Z", "+00:00"))
+                # Date-only timestamps arrive as midnight UTC (T00:00:00.000Z); keep their calendar date
+                if dt_utc.hour == 0 and dt_utc.minute == 0 and dt_utc.second == 0:
+                    return dt_utc.date()
+                return dt_utc.astimezone(tz).date()
+            except ValueError:
+                pass
 
-    # Preserve <svg> presence as a lightweight marker so Gemini sees the dub microphone icon
-    for svg in soup.find_all("svg"):
-        svg.replace_with(" [ICON] ")
-
-    root = soup.find("main") or soup.body or soup
-    allowed_attrs = {"datetime", "aria-label", "title", "data-t"}
-
-    for tag in root.find_all(True):
-        tag.attrs = {k: v for k, v in tag.attrs.items() if k in allowed_attrs}
-
-    cleaned = str(root)
-    cleaned = re.sub(r'\s+', ' ', cleaned)
-    return cleaned
-
-
-def parse_calendar_with_gemini(cleaned_html: str, scan_watchlist: list[str], now_local: datetime) -> list[MatchedRelease]:
-    """Uses Gemini Structured Outputs to extract matching English-dubbed drops from the calendar."""
-    today_date = now_local.strftime("%Y-%m-%d")
-    today_md = f"{now_local.month}/{now_local.day}"
-    today_month_abbr = now_local.strftime("%b %d")  # e.g., "Nov 29"
-    today_name = now_local.strftime("%A")
-    today_idx = now_local.weekday()
-
-    watchlist_formatted = "\n".join(f"- {title}" for title in scan_watchlist)
-
-    prompt = f"""
-    You are parsing the rendered Crunchyroll Release Calendar HTML to find English-dubbed episode releases.
-
-    Current Context:
-    - Today's Date: {today_date} ({today_month_abbr} / {today_md})
-    - Today's Day of Week: {today_name} (weekday_index = {today_idx}, where 0=Monday, 1=Tuesday, 2=Wednesday, 3=Thursday, 4=Friday, 5=Saturday, 6=Sunday)
-    - Target Date Window: ONLY extract releases airing today ({today_name}, {today_month_abbr}, {today_md}, or 'TODAY'). Ignore other days of the week.
-
-    Watchlist to Match Against:
-    {watchlist_formatted}
-
-    Extraction Rules:
-    1. Only include releases that have an English Dub. On Crunchyroll's redesigned calendar cards, dubbed audio languages appear in `aria-label` (e.g., 'Audio languages: EN' or 'Audio languages: EN, DE...') and as uppercase codes next to a microphone icon marker (e.g., 'EN [ICON]' or 'EN, DE, ... +11 [ICON]'). Ignore cards that do not list 'EN' in their audio languages.
-    2. Only include releases that match one of the shows in the "Watchlist to Match Against" (allow minor punctuation or season subtitle differences, and set `watchlist_name` to the exact string from the watchlist).
-    3. Normalize `episode_info` strictly as 'Episode <number>' (e.g., convert 'S1: 10' or 'Season 1, episode 10' to 'Episode 10', and 'S2: 1' to 'Episode 1'—never include the season number, or use 'New Drop' if no episode number is listed).
-    4. Set `weekday_index` to {today_idx} for today's releases.
-
-    Cleaned Calendar HTML:
-    {cleaned_html}
-    """
-
-    print(f"🧠 Sending cleaned calendar ({len(cleaned_html):,} chars) to Gemini ({PRIMARY_MODEL})...")
-    response = generate_with_reliability(contents=prompt, schema=CalendarExtraction, temperature=0.0)
-
-    if not response or not response.text:
-        print("❌ Gemini returned an empty response for calendar extraction.")
-        return []
-
-    try:
-        parsed = CalendarExtraction.model_validate_json(response.text)
-        return parsed.matches
-    except Exception as e:
-        print(f"❌ Failed to validate Gemini structured output: {e}")
-        return []
+    return None
 
 
-# ─── MAIN SCRAPER ENGINE ──────────────────────────────────────────────────────
+def format_episode_info(meta: dict) -> tuple[str, int | None]:
+    """Extracts a clean episode label and integer episode number for DB updates."""
+    ep_num = meta.get("episode_number")
+    if isinstance(ep_num, int):
+        return f"Episode {ep_num}", ep_num
+    if isinstance(ep_num, float):
+        clean_num = int(ep_num) if ep_num.is_integer() else ep_num
+        return f"Episode {clean_num}", int(ep_num)
+
+    ep_str = str(meta.get("episode") or "").strip()
+    if ep_str:
+        nums = [int(n) for n in re.findall(r'\d+', ep_str)]
+        if "-" in ep_str and nums:
+            return f"Episodes {ep_str}", max(nums)
+        if nums:
+            return f"Episode {ep_str}", max(nums)
+
+    return "New Drop", None
+
+
+def match_watchlist_title(series_title: str, scan_watchlist: list[str]) -> str | None:
+    """Matches a Crunchyroll series_title against the user's watchlist (exact first, then substring)."""
+    s_clean = series_title.strip().lower()
+    if not s_clean:
+        return None
+
+    for anime in scan_watchlist:
+        if anime.strip().lower() == s_clean:
+            return anime
+
+    for anime in scan_watchlist:
+        a_clean = anime.strip().lower()
+        if a_clean in s_clean or (len(s_clean) >= 4 and s_clean in a_clean):
+            return anime
+
+    return None
+
+
+# ─── MAIN SCANNER ENGINE ──────────────────────────────────────────────────────
 def scan_live_calendar():
     init_db()
 
@@ -453,46 +444,56 @@ def scan_live_calendar():
         print("ℹ️ No 'Watching' or 'Dormant' shows in database. Skipping scan.")
         return
 
-    print("🛰️ Rendering Crunchyroll Release Calendar with headless Chromium...")
-    raw_html = fetch_rendered_calendar_html(CALENDAR_URL)
-    if not raw_html:
+    tz_local = ZoneInfo("America/New_York")
+    now_local = datetime.now(tz_local)
+    today_date = now_local.date()
+    today_weekday = now_local.weekday()
+
+    print(f"🛰️ Fetching Crunchyroll release feed for {now_local.strftime('%A %Y-%m-%d')}...")
+    episodes = fetch_recent_crunchyroll_episodes(now_local)
+    if episodes is None:
+        print("⚠️ Aborting scan due to Crunchyroll API fetch failure (skipping false alerts).")
         return
 
-    cleaned_html = sanitize_calendar_html(raw_html)
-    if len(cleaned_html) < 2000:
-        print(f"⚠️ Warning: Rendered calendar HTML is unexpectedly small ({len(cleaned_html)} chars). Page may not have finished loading.")
-        return
-
-    now_local = datetime.now(ZoneInfo("America/New_York"))
-    print(f"📅 Evaluating releases for {now_local.strftime('%A %Y-%m-%d')}...\n")
-
-    extracted_matches = parse_calendar_with_gemini(cleaned_html, scan_watchlist, now_local)
+    print(f"📦 Retrieved {len(episodes)} recent episode entries. Filtering for en-US dubs airing today...\n")
 
     matched_drops = []
     found_titles_today = set()
 
-    for item in extracted_matches:
-        matched_watchlist_name = next(
-            (anime for anime in scan_watchlist if anime.lower() == item.watchlist_name.lower()),
-            None
-        )
+    for item in episodes:
+        meta = item.get("episode_metadata") or {}
+
+        if meta.get("is_clip"):
+            continue
+
+        if str(meta.get("audio_locale", "")).lower() != "en-us":
+            continue
+
+        release_date = get_release_date_local(meta, tz_local)
+        if release_date != today_date:
+            continue
+
+        series_title = meta.get("series_title") or item.get("title") or ""
+        matched_watchlist_name = match_watchlist_title(series_title, scan_watchlist)
         if not matched_watchlist_name:
             continue
 
-        process_episode_drop(matched_watchlist_name, item.weekday_index, item.episode_info)
+        episode_string, explicit_ep_num = format_episode_info(meta)
 
-        if item.weekday_index == now_local.weekday() and matched_watchlist_name in active_watching:
+        process_episode_drop(matched_watchlist_name, today_weekday, episode_string, explicit_ep_num)
+
+        if matched_watchlist_name in active_watching:
             found_titles_today.add(matched_watchlist_name)
 
-        clean_entry = (item.calendar_title, item.episode_info)
+        clean_entry = (series_title, episode_string)
         if clean_entry not in matched_drops:
-            print(f"   🎯 MATCH: {item.calendar_title} ({item.episode_info})")
+            print(f"   🎯 MATCH: {series_title} ({episode_string})")
             matched_drops.append(clean_entry)
 
     print("\n" + "=" * 50 + "\n")
 
     # 1. Process schedule anomalies for the day
-    missing_alerts = check_missing_schedules(found_titles_today, now_local.weekday())
+    missing_alerts = check_missing_schedules(found_titles_today, today_weekday)
 
     # 2. Evaluate need for a new recommendation (single call when quiet)
     recommendation_line = get_smart_recommendation(len(matched_drops))
